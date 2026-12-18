@@ -11,13 +11,16 @@ DATA_FILE = Path("data.csv")
 WORK_DAYS_PER_MONTH = 22
 STATUS_ORDER = [0, 1, 2, 3, 4]
 STATUS_COLORS = {0: "#2ca02c", 1: "#ffe28a", 2: "#ff9999", 3: "#8b0000", 4: "#800080"}
+TOP_N = 4
+# Users who are always shown in the stats, even if they are not in the top N
+ALWAYS_INCLUDE = ["lduplooy"]
 
 # --- DATA LOADING & CLEANING ---
 @st.cache_data
 def load_data(path):
     df = pd.read_csv(path, sep=";")
     df.columns = df.columns.astype(str).str.strip().str.lower().str.replace(" ", "_")
-    
+
     rename_map = {
         "datetime": "date_time",
         "date": "date_time",
@@ -48,7 +51,7 @@ def load_data(path):
         )
         # Enforce that numbers must be within the valid status list (0-4)
         df.loc[~df["status_num"].isin(STATUS_ORDER), "status_num"] = pd.NA
-        
+
         # Completely drop rows where the status is missing, text-only, or invalid
         df = df.dropna(subset=["status_num"])
         df["status_num"] = df["status_num"].astype(int)
@@ -71,7 +74,7 @@ except Exception as e:
 # --- TIME RANGE SETUP ---
 latest_dt = df["date_time"].max()
 current_month_start = pd.Timestamp(latest_dt.year, latest_dt.month, 1)
-end_month = current_month_start 
+end_month = current_month_start
 
 months_12 = pd.date_range(end=end_month, periods=12, freq="MS")
 months_3 = pd.date_range(end=end_month, periods=3, freq="MS")
@@ -79,7 +82,19 @@ months_3 = pd.date_range(end=end_month, periods=3, freq="MS")
 df_12 = df[df["date_time"].dt.to_period("M").dt.to_timestamp().isin(months_12)].copy()
 df_12["month"] = df_12["date_time"].dt.to_period("M").dt.to_timestamp()
 
-top_users = df_12["user"].value_counts().head(4).index.tolist()
+top_users = df_12["user"].value_counts().head(TOP_N).index.tolist()
+
+# Add the always-included users (case-insensitive match on the user name)
+missing_users = []
+all_users_12 = df_12["user"].unique().tolist()
+for wanted in ALWAYS_INCLUDE:
+    matches = [u for u in all_users_12 if u.lower() == wanted.lower()]
+    if not matches:
+        missing_users.append(wanted)
+    for m in matches:
+        if m not in top_users:
+            top_users.append(m)
+
 df_top = df_12[df_12["user"].isin(top_users)].copy()
 
 # --- SIDEBAR STATISTICS ---
@@ -91,8 +106,10 @@ with st.sidebar:
         f"Reporting period: {months_12[0].strftime('%b %Y')} to {months_12[-1].strftime('%b %Y')} "
         f"(includes current/latest month)"
     )
+    if missing_users:
+        st.warning(f"No samples in the last 12 months for: {', '.join(missing_users)}")
 
-st.subheader("👥 Top 4 Diagnosticians")
+st.subheader(f"👥 Top {TOP_N} Diagnosticians + Selected")
 st.markdown(", ".join([f"**{user}**" for user in top_users]))
 
 # --- LINE GRAPH: GRAND TOTAL ONLY ---
@@ -117,7 +134,7 @@ fig_total.update_traces(
 fig_total.update_layout(xaxis_title="Month", yaxis_title="Samples", showlegend=False)
 st.plotly_chart(fig_total, use_container_width=True)
 
-# --- LINE GRAPH: ALL 4 DIAGNOSTICIANS TOGETHER ---
+# --- LINE GRAPH: ALL SELECTED DIAGNOSTICIANS TOGETHER ---
 st.subheader("📈 Diagnostician Trends (Last 12 Months)")
 
 monthly_top_users = df_top.groupby(["month", "user"]).size().reset_index(name="samples")
@@ -133,7 +150,7 @@ fig_users = px.line(
     color="user",
     category_orders={"user": legend_order},
     markers=True,
-    title="Monthly samples: Top 4 Diagnosticians",
+    title="Monthly samples: Selected Diagnosticians",
 )
 fig_users.update_layout(
     xaxis_title="Month",
@@ -150,7 +167,8 @@ with col1:
     st.markdown("### 🗓️ Last 12 Months Analysis")
     user_month = df_top.groupby(["user", "month"]).size().reset_index(name="samples")
     avg_month = user_month.groupby("user", as_index=False)["samples"].mean().rename(columns={"samples": "avg_samples_per_month"})
-    
+    avg_month = avg_month.set_index("user").reindex(top_users).reset_index()
+
     fig2 = px.bar(
         avg_month, x="user", y="avg_samples_per_month", text_auto=".2f",
         title="Avg samples per month per diagnostician",
@@ -209,7 +227,7 @@ with col_pie2:
     status_cols = st.columns(2)
     for i, user in enumerate(top_users):
         user_status = df_top[df_top["user"] == user].copy()
-        
+
         # Simplified, explicit status count logic
         status_counts = (
             user_status
@@ -217,7 +235,7 @@ with col_pie2:
             .size()
             .reset_index(name="count")
         )
-        
+
         # Ensure all statuses 0–4 are present
         status_counts = status_counts.set_index("status_num").reindex(STATUS_ORDER, fill_value=0).reset_index()
 
@@ -246,5 +264,6 @@ st.markdown("---")
 st.subheader("📋 Monthly Production Summary")
 table_source = monthly_top_users.pivot_table(index="month", columns="user", values="samples", fill_value=0)
 table = table_source.reindex(months_12, fill_value=0)
+table = table.reindex(columns=[u for u in top_users if u in table.columns])
 table.index = table.index.strftime("%b %Y")
 st.dataframe(table, use_container_width=True)
